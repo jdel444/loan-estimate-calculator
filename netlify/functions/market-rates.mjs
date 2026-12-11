@@ -1,56 +1,82 @@
 // Serves the latest Optimal Blue market averages (OBMMI, published on FRED) and the 30-day average SOFR (NY Fed)
 // at /api/market-rates. The calculator page calls this on load and from its "Pull Optimal Blue averages" button,
-// because browsers can't read FRED directly. No API key is needed.
+// because browsers can't read FRED directly.
+//
+// Two ways to read FRED:
+//  1. FRED's official data API, used when the Netlify environment variable FRED_API_KEY is set (free key from
+//     fredaccount.stlouisfed.org). This is the dependable route for a server.
+//  2. Otherwise FRED's public CSV download, asked once for all five series, the way a browser would.
+// If both fail, the reply says why in "errors" (open /api/market-rates in a browser to read it).
 
 const OBMMI = { CONV: 'OBMMIC30YF', FHA: 'OBMMIFHA30YF', VA: 'OBMMIVA30YF', USDA: 'OBMMIUSDA30YF', JUMBO: 'OBMMIJUMBO30YF' };
+const FRED_API = 'https://api.stlouisfed.org/fred/series/observations';
 const FRED_CSV = 'https://fred.stlouisfed.org/graph/fredgraph.csv';
 const SOFR_URL = 'https://markets.newyorkfed.org/api/rates/secured/sofrai/last/1.json';
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 
-async function getText(url) {
-  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
+async function getText(url, label, ms = 7000) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'hw-loanestimator/1.0', Accept: 'text/csv,application/json,*/*' } });
-    if (!r.ok) throw new Error(url.split('?')[0] + ' answered ' + r.status);
+    const r = await fetch(url, { signal: ctl.signal, redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, Accept: 'text/csv,application/json,text/plain,*/*' } });
+    if (!r.ok) throw new Error(label + ' answered HTTP ' + r.status);
     return await r.text();
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error(label + ' took longer than ' + ms / 1000 + 's');
+    throw e instanceof Error && e.message.startsWith(label) ? e : new Error(label + ': ' + (e && e.message || e));
   } finally { clearTimeout(t); }
 }
 
-// one CSV per series: FRED's multi-series CSV can drop a column when one series lags, so each is read on its own
-async function marketAverages() {
-  const from = new Date(Date.now() - 45 * 864e5).toISOString().slice(0, 10);
+const since = days => new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+
+async function viaApi(key) {
   const market = {}, dates = {}, errors = [];
   await Promise.all(Object.entries(OBMMI).map(async ([prog, id]) => {
     try {
-      const rows = (await getText(FRED_CSV + '?id=' + id + '&cosd=' + from)).trim().split(/\r?\n/).map(l => l.split(','));
-      if (rows.length < 2 || !/^\s*\d{4}-\d{2}-\d{2}/.test(rows[rows.length - 1][0] || '')) throw new Error(id + ': unexpected reply');
-      for (let i = rows.length - 1; i > 0; i--) {
-        const x = parseFloat(rows[i][1]);
-        if (x > 0) { market[prog] = x; dates[prog] = rows[i][0].trim(); break; }
-      }
+      const q = new URLSearchParams({ series_id: id, api_key: key, file_type: 'json', sort_order: 'desc', limit: '15', observation_start: since(45) });
+      const j = JSON.parse(await getText(FRED_API + '?' + q, 'FRED API (' + id + ')'));
+      const o = (j.observations || []).find(x => parseFloat(x.value) > 0);
+      if (o) { market[prog] = parseFloat(o.value); dates[prog] = o.date; } else errors.push('FRED API (' + id + '): no recent value');
     } catch (e) { errors.push(String(e.message || e)); }
   }));
-  const marketDate = Object.values(dates).sort().pop() || '';
-  return { market, marketDate, marketDates: dates, errors };
+  return { market, dates, errors };
+}
+
+async function viaCsv() {
+  const market = {}, dates = {}, errors = [];
+  try {
+    const txt = await getText(FRED_CSV + '?id=' + Object.values(OBMMI).join(',') + '&cosd=' + since(45), 'FRED download', 8000);
+    const rows = txt.trim().split(/\r?\n/).map(l => l.split(',').map(c => c.trim()));
+    if (rows.length < 2 || !/^\d{4}-\d{2}-\d{2}/.test(rows[rows.length - 1][0] || '')) throw new Error('FRED download: unexpected reply (' + txt.slice(0, 60).replace(/\s+/g, ' ') + ')');
+    const head = rows[0];
+    for (const [prog, id] of Object.entries(OBMMI)) {
+      const c = head.indexOf(id); if (c < 0) continue;
+      for (let i = rows.length - 1; i > 0; i--) { const x = parseFloat(rows[i][c]); if (x > 0) { market[prog] = x; dates[prog] = rows[i][0]; break; } }
+    }
+  } catch (e) { errors.push(String(e.message || e)); }
+  return { market, dates, errors };
 }
 
 async function sofr30() {
   try {
-    const j = JSON.parse(await getText(SOFR_URL)), x = j && j.refRates && j.refRates[0], v = x && parseFloat(x.average30day);
+    const j = JSON.parse(await getText(SOFR_URL, 'NY Fed SOFR', 5000)), x = j && j.refRates && j.refRates[0], v = x && parseFloat(x.average30day);
     return v > 0 ? { sofr: v, sofrDate: x.effectiveDate || '' } : {};
   } catch (e) { return { sofrError: String(e.message || e) }; }
 }
 
 export default async () => {
-  const [m, s] = await Promise.all([marketAverages(), sofr30()]);
-  const ok = Object.keys(m.market).length > 0;
-  const body = { market: ok ? m.market : null, marketDate: m.marketDate, marketDates: m.marketDates, source: 'Optimal Blue OBMMI via FRED', ...s, fetchedAt: new Date().toISOString() };
-  if (m.errors.length) body.errors = m.errors;
-  return new Response(JSON.stringify(body), {
+  const key = (process.env.FRED_API_KEY || '').trim();
+  const sofrP = sofr30();
+  let m = key ? await viaApi(key) : { market: {}, dates: {}, errors: [] };
+  if (!Object.keys(m.market).length) { const c = await viaCsv(); m = { market: c.market, dates: c.dates, errors: [...m.errors, ...c.errors] }; }
+  const s = await sofrP, ok = Object.keys(m.market).length > 0;
+  const body = { market: ok ? m.market : null, marketDate: Object.values(m.dates).sort().pop() || '', marketDates: m.dates,
+    source: 'Optimal Blue OBMMI via FRED' + (key ? ' (API key set)' : ' (no API key)'), ...s, fetchedAt: new Date().toISOString() };
+  if (m.errors.length) body.errors = m.errors.map(e => key ? e.split(key).join('***') : e);
+  return new Response(JSON.stringify(body, null, 1), {
     status: ok ? 200 : 502,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': '*',
-      // browsers always ask again; Netlify's edge keeps an answer for up to an hour so FRED isn't asked on every visit
       'Cache-Control': 'public, max-age=0, must-revalidate',
       'Netlify-CDN-Cache-Control': ok ? 'public, max-age=3600, stale-while-revalidate=3600' : 'no-store'
     }
