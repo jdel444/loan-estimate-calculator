@@ -6,7 +6,7 @@
 //  1. FRED's official data API, used when the Netlify environment variable FRED_API_KEY is set (free key from
 //     fredaccount.stlouisfed.org). This is the dependable route for a server.
 //  2. Otherwise FRED's public CSV download, asked once for all five series, the way a browser would.
-// If both fail, the reply says why in "errors" (open /api/market-rates in a browser to read it).
+// Both run at once (Netlify allows a function about 10 seconds). If both fail, the reply says why in "errors" (open /api/market-rates in a browser to read it).
 
 const OBMMI = { CONV: 'OBMMIC30YF', FHA: 'OBMMIFHA30YF', VA: 'OBMMIVA30YF', USDA: 'OBMMIUSDA30YF', JUMBO: 'OBMMIJUMBO30YF' };
 const FRED_API = 'https://api.stlouisfed.org/fred/series/observations';
@@ -33,7 +33,7 @@ async function viaApi(key) {
   await Promise.all(Object.entries(OBMMI).map(async ([prog, id]) => {
     try {
       const q = new URLSearchParams({ series_id: id, api_key: key, file_type: 'json', sort_order: 'desc', limit: '15', observation_start: since(45) });
-      const j = JSON.parse(await getText(FRED_API + '?' + q, 'FRED API (' + id + ')'));
+      const j = JSON.parse(await getText(FRED_API + '?' + q, 'FRED API (' + id + ')', 8500));
       const o = (j.observations || []).find(x => parseFloat(x.value) > 0);
       if (o) { market[prog] = parseFloat(o.value); dates[prog] = o.date; } else errors.push('FRED API (' + id + '): no recent value');
     } catch (e) { errors.push(String(e.message || e)); }
@@ -44,7 +44,7 @@ async function viaApi(key) {
 async function viaCsv() {
   const market = {}, dates = {}, errors = [];
   try {
-    const txt = await getText(FRED_CSV + '?id=' + Object.values(OBMMI).join(',') + '&cosd=' + since(45), 'FRED download', 8000);
+    const txt = await getText(FRED_CSV + '?id=' + Object.values(OBMMI).join(',') + '&cosd=' + since(45), 'FRED download', 8500);
     const rows = txt.trim().split(/\r?\n/).map(l => l.split(',').map(c => c.trim()));
     if (rows.length < 2 || !/^\d{4}-\d{2}-\d{2}/.test(rows[rows.length - 1][0] || '')) throw new Error('FRED download: unexpected reply (' + txt.slice(0, 60).replace(/\s+/g, ' ') + ')');
     const head = rows[0];
@@ -64,13 +64,15 @@ async function sofr30() {
 }
 
 export default async () => {
-  const key = (process.env.FRED_API_KEY || '').trim();
-  const sofrP = sofr30();
-  let m = key ? await viaApi(key) : { market: {}, dates: {}, errors: [] };
-  if (!Object.keys(m.market).length) { const c = await viaCsv(); m = { market: c.market, dates: c.dates, errors: [...m.errors, ...c.errors] }; }
-  const s = await sofrP, ok = Object.keys(m.market).length > 0;
+  const t0 = Date.now(), key = (process.env.FRED_API_KEY || (globalThis.Netlify && Netlify.env && Netlify.env.get('FRED_API_KEY')) || '').trim();
+  // Netlify stops a function at about 10 seconds, so every lookup runs at the same time and gets under 9
+  const sP = sofr30(), cP = viaCsv(), a = key ? await viaApi(key) : { market: {}, dates: {}, errors: [] };
+  // the official API is enough when it answers; the download is only waited for when it didn't
+  const c = Object.keys(a.market).length ? { market: {}, dates: {}, errors: [] } : await cP, s = await sP;
+  const m = { market: { ...c.market, ...a.market }, dates: { ...c.dates, ...a.dates }, errors: [...a.errors, ...c.errors] };
+  const ok = Object.keys(m.market).length > 0;
   const body = { market: ok ? m.market : null, marketDate: Object.values(m.dates).sort().pop() || '', marketDates: m.dates,
-    source: 'Optimal Blue OBMMI via FRED' + (key ? ' (API key set)' : ' (no API key)'), ...s, fetchedAt: new Date().toISOString() };
+    source: 'Optimal Blue OBMMI via FRED' + (key ? ' (API key set)' : ' (no API key)'), ...s, fetchedAt: new Date().toISOString(), ms: Date.now() - t0 };
   if (m.errors.length) body.errors = m.errors.map(e => key ? e.split(key).join('***') : e);
   return new Response(JSON.stringify(body, null, 1), {
     status: ok ? 200 : 502,
