@@ -63,8 +63,19 @@ async function sofr30() {
   } catch (e) { return { sofrError: String(e.message || e) }; }
 }
 
+// the key from FRED_API_KEY, or from any other variable whose name mentions FRED (a typo or space in the name);
+// a FRED key is 32 letters and numbers. Only variable names are ever shown, never values.
+function findKey() {
+  const env = { ...process.env };
+  try { if (globalThis.Netlify && Netlify.env && Netlify.env.toObject) Object.assign(env, Netlify.env.toObject()); } catch (e) {}
+  const fredNames = Object.keys(env).filter(n => /fred/i.test(n));
+  const names = ['FRED_API_KEY', ...fredNames.filter(n => n !== 'FRED_API_KEY')];
+  for (const n of names) { const v = String(env[n] || '').trim(); if (/^[A-Za-z0-9]{20,64}$/.test(v)) return { key: v, keyName: n, fredNames }; }
+  return { key: '', keyName: '', fredNames };
+}
+
 export default async () => {
-  const t0 = Date.now(), key = (process.env.FRED_API_KEY || (globalThis.Netlify && Netlify.env && Netlify.env.get('FRED_API_KEY')) || '').trim();
+  const t0 = Date.now(), { key, keyName, fredNames } = findKey();
   // Netlify stops a function at about 10 seconds, so every lookup runs at the same time and gets under 9
   const sP = sofr30(), cP = viaCsv(), a = key ? await viaApi(key) : { market: {}, dates: {}, errors: [] };
   // the official API is enough when it answers; the download is only waited for when it didn't
@@ -72,7 +83,7 @@ export default async () => {
   const m = { market: { ...c.market, ...a.market }, dates: { ...c.dates, ...a.dates }, errors: [...a.errors, ...c.errors] };
   const ok = Object.keys(m.market).length > 0;
   const body = { market: ok ? m.market : null, marketDate: Object.values(m.dates).sort().pop() || '', marketDates: m.dates,
-    source: 'Optimal Blue OBMMI via FRED' + (key ? ' (API key set)' : ' (no API key)'), ...s, fetchedAt: new Date().toISOString(), ms: Date.now() - t0 };
+    source: 'Optimal Blue OBMMI via FRED' + (key ? ' (API key from ' + keyName + ')' : ' (no API key: ' + (fredNames.length ? 'found ' + fredNames.join(', ') + ' but no usable key' : 'no FRED_API_KEY reached this function') + ')'), ...s, fetchedAt: new Date().toISOString(), ms: Date.now() - t0 };
   if (m.errors.length) body.errors = m.errors.map(e => key ? e.split(key).join('***') : e);
   return new Response(JSON.stringify(body, null, 1), {
     status: ok ? 200 : 502,
